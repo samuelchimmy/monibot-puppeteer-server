@@ -1,14 +1,6 @@
 /**
  * MoniBot Dashboard Puppeteer Server
- * 
- * Provides API endpoints for OpenClaw agent to control the MoniBot dashboard.
- * Handles authentication, navigation, button clicking, and activity monitoring.
- * 
- * Environment Variables:
- * - PORT: Server port (default: 3000)
- * - DASHBOARD_URL: MoniPay dashboard URL (default: https://monipay.xyz/)
- * - DASHBOARD_PIN: PIN for authentication (default: 0902)
- * - HEADLESS: Run browser in headless mode (default: true)
+ * Updated to support LocalStorage Injection for Wallet Auth
  */
 
 import express from 'express';
@@ -20,10 +12,15 @@ dotenv.config();
 const app = express();
 app.use(express.json());
 
+// --- CONFIGURATION ---
 const PORT = process.env.PORT || 3000;
 const DASHBOARD_URL = process.env.DASHBOARD_URL || 'https://monipay.xyz/';
 const DASHBOARD_PIN = process.env.DASHBOARD_PIN || '0902';
 const HEADLESS = process.env.HEADLESS !== 'false';
+
+// NEW: Wallet Credentials from Env Vars
+const WALLET_STORAGE_KEY = process.env.WALLET_STORAGE_KEY; 
+const WALLET_STORAGE_VALUE = process.env.WALLET_STORAGE_VALUE;
 
 let browser = null;
 let page = null;
@@ -36,15 +33,11 @@ const delay = (time) => new Promise(function(resolve) {
 
 // ============ Browser Management ============
 
-/**
- * Initialize browser and navigate to dashboard
- */
 async function initBrowser() {
   try {
     console.log('🚀 Initializing browser...');
     
     browser = await puppeteer.launch({
-      // CRITICAL FOR RAILWAY: Use the environment path or fallback to local
       executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || puppeteer.executablePath(),
       headless: HEADLESS ? "new" : false,
       args: [
@@ -59,7 +52,6 @@ async function initBrowser() {
     page = await browser.newPage();
     await page.setViewport({ width: 1920, height: 1080 });
     
-    // Log console messages from the browser to the node terminal for debugging
     page.on('console', msg => console.log('PAGE LOG:', msg.text()));
     
     console.log('✅ Browser initialized');
@@ -71,26 +63,49 @@ async function initBrowser() {
 }
 
 /**
- * Navigate to dashboard and authenticate
+ * Navigate to dashboard, INJECT WALLET, and authenticate
  */
 async function navigateToDashboard() {
   try {
-    console.log('🔑 Navigating to dashboard and authenticating...');
+    console.log('🔑 Navigating to dashboard...');
     
-    // Step 1: Load homepage
-    await page.goto(DASHBOARD_URL, { waitUntil: 'networkidle2', timeout: 60000 });
-    console.log('  ✅ Homepage loaded');
+    // 1. Go to the site initially to set up the domain scope
+    await page.goto(DASHBOARD_URL, { waitUntil: 'domcontentloaded' });
     
-    // Step 2: Enter PIN on welcome page
-    await page.waitForSelector('input[type="password"], input[type="text"]', { timeout: 15000 });
-    await page.type('input[type="password"], input[type="text"]', DASHBOARD_PIN);
-    await page.keyboard.press('Enter');
-    console.log('  ✅ Welcome PIN entered');
+    // 2. INJECT LOCAL STORAGE (The Critical Step)
+    if (WALLET_STORAGE_KEY && WALLET_STORAGE_VALUE) {
+        console.log('💉 Injecting Wallet Data into LocalStorage...');
+        await page.evaluate((key, value) => {
+            localStorage.setItem(key, value);
+        }, WALLET_STORAGE_KEY, WALLET_STORAGE_VALUE);
+        
+        console.log('✅ Wallet data injected. Reloading page...');
+        
+        // 3. Reload page so the app reads the new storage data
+        await page.reload({ waitUntil: 'networkidle2', timeout: 60000 });
+    } else {
+        console.log('⚠️ No WALLET_STORAGE_KEY found in env vars. Assuming manual setup or public page.');
+        // Just wait for load if we didn't reload
+        await page.waitForSelector('body', { timeout: 30000 });
+    }
+
+    console.log('  ✅ Homepage loaded (Post-Injection)');
     
-    // Wait for page to load
+    // 4. Enter PIN on welcome page
+    // We look for input. If it asks to "Import Wallet" instead of PIN, the injection failed.
+    try {
+        await page.waitForSelector('input[type="password"], input[type="text"]', { timeout: 10000 });
+        await page.type('input[type="password"], input[type="text"]', DASHBOARD_PIN);
+        await page.keyboard.press('Enter');
+        console.log('  ✅ Welcome PIN entered');
+    } catch (e) {
+        console.error('❌ Could not find PIN input. The bot might be stuck on "Create Wallet" screen. Check WALLET_STORAGE_KEY.');
+        throw new Error('Login failed: PIN input not found');
+    }
+    
     await delay(2000);
     
-    // Step 3: Click settings icon (top right)
+    // 5. Click settings icon (top right)
     try {
         await page.waitForSelector('[aria-label="Settings"], button[class*="settings"]', { timeout: 10000 });
         await page.click('[aria-label="Settings"], button[class*="settings"]');
@@ -101,7 +116,7 @@ async function navigateToDashboard() {
     
     await delay(1000);
     
-    // Step 4: Enter PIN again in settings (if prompted)
+    // 6. Enter PIN again in settings (if prompted)
     const settingsPinInput = await page.$('input[type="password"], input[type="text"]');
     if (settingsPinInput) {
         await page.type('input[type="password"], input[type="text"]', DASHBOARD_PIN);
@@ -110,7 +125,7 @@ async function navigateToDashboard() {
         await delay(2000);
     }
     
-    // Step 5: Scroll to "Monibot AI" section
+    // 7. Scroll to "Monibot AI" section
     await page.evaluate(() => {
       const monibotSection = Array.from(document.querySelectorAll('*')).find(
         el => el.textContent && (el.textContent.includes('MoniBot AI') || el.textContent.includes('Monibot AI'))
@@ -123,7 +138,7 @@ async function navigateToDashboard() {
     
     await delay(1000);
     
-    // Step 6: Click MoniBot AI section/button
+    // 8. Click MoniBot AI section/button
     await page.evaluate(() => {
       const monibotButton = Array.from(document.querySelectorAll('button, div[role="button"], a')).find(
         el => el.textContent && (el.textContent.includes('MoniBot AI') || el.textContent.includes('Monibot AI'))
@@ -134,7 +149,7 @@ async function navigateToDashboard() {
     
     await delay(2000);
     
-    // Step 7: Wallet authentication (enter PIN again)
+    // 9. Wallet authentication (enter PIN again)
     const pinInput = await page.$('input[type="password"], input[type="text"]');
     if (pinInput) {
       await pinInput.click({ clickCount: 3 }); // Select all
@@ -143,10 +158,9 @@ async function navigateToDashboard() {
       console.log('  ✅ Wallet authenticated');
     }
     
-    // Step 8: Wait for dashboard to load
+    // 10. Wait for dashboard to load
     await delay(3000);
     
-    // Verify dashboard loaded
     const dashboardLoaded = await page.evaluate(() => {
       return document.body.textContent.includes('Bot Dashboard') || 
              document.body.textContent.includes('Campaign controls');
@@ -168,6 +182,8 @@ async function navigateToDashboard() {
     return false;
   }
 }
+
+// ... (Rest of your functions: startKeepAlive, stopKeepAlive, etc., stay exactly the same) ...
 
 /**
  * Keep dashboard alive by clicking empty space every minute
@@ -192,9 +208,6 @@ function startKeepAlive() {
   console.log('💓 Keep-alive started (click every 60s)');
 }
 
-/**
- * Stop keep-alive interval
- */
 function stopKeepAlive() {
   if (keepAliveInterval) {
     clearInterval(keepAliveInterval);
@@ -205,9 +218,6 @@ function stopKeepAlive() {
 
 // ============ API Endpoints ============
 
-/**
- * Health check
- */
 app.get('/health', (req, res) => {
   res.json({
     status: 'ok',
@@ -217,9 +227,6 @@ app.get('/health', (req, res) => {
   });
 });
 
-/**
- * Initialize browser and navigate to dashboard
- */
 app.post('/init', async (req, res) => {
   try {
     if (browser) {
@@ -247,17 +254,12 @@ app.post('/init', async (req, res) => {
   }
 });
 
-/**
- * Take screenshot of current page
- */
 app.get('/screenshot', async (req, res) => {
   try {
     if (!page) {
       return res.status(400).json({ error: 'Browser not initialized. Call /init first.' });
     }
-    
     const screenshot = await page.screenshot({ encoding: 'base64', fullPage: false });
-    
     res.json({
       success: true,
       screenshot: screenshot,
@@ -268,9 +270,6 @@ app.get('/screenshot', async (req, res) => {
   }
 });
 
-/**
- * Get dashboard data (contract balance, activities, campaigns)
- */
 app.get('/dashboard/data', async (req, res) => {
   try {
     if (!page) {
@@ -283,14 +282,12 @@ app.get('/dashboard/data', async (req, res) => {
         return el ? el.textContent.trim() : null;
       };
       
-      // Extract contract balance
       const balanceText = getText('div:has(> div:contains("Contract")) div') || 
                           Array.from(document.querySelectorAll('*')).find(
                             el => el.textContent && el.textContent.includes('Contract$')
                           )?.textContent;
       const balance = balanceText ? balanceText.match(/\$(\d+\.?\d*)/)?.[1] : null;
       
-      // Extract activities
       const activities = Array.from(document.querySelectorAll('div[class*="activity"], li')).map(el => {
         const text = el.textContent.trim();
         if (text.includes('·')) {
@@ -300,12 +297,10 @@ app.get('/dashboard/data', async (req, res) => {
         return null;
       }).filter(Boolean).slice(0, 10);
       
-      // Check for pending campaigns
       const pendingCampaigns = Array.from(document.querySelectorAll('*')).filter(
         el => el.textContent && el.textContent.includes('Pending')
       ).length;
       
-      // Check if locked
       const isLocked = document.body.textContent.includes('Dashboard locked') ||
                        document.body.textContent.includes('Enter PIN');
       
@@ -324,33 +319,21 @@ app.get('/dashboard/data', async (req, res) => {
   }
 });
 
-/**
- * Click a campaign schedule button
- */
 app.post('/dashboard/campaign/schedule', async (req, res) => {
   try {
     if (!page) {
       return res.status(400).json({ error: 'Browser not initialized. Call /init first.' });
     }
+    const { time } = req.body; 
+    if (!time) return res.status(400).json({ error: 'Missing "time" parameter' });
     
-    const { time } = req.body; // e.g., "4:00 PM" or "8:00 PM"
-    
-    if (!time) {
-      return res.status(400).json({ error: 'Missing "time" parameter (e.g., "4:00 PM")' });
-    }
-    
-    // Find and click the Schedule button for the specified time
     const clicked = await page.evaluate((targetTime) => {
-      // Find all elements containing the target time
       const timeElements = Array.from(document.querySelectorAll('*')).filter(
         el => el.textContent && el.textContent.includes(targetTime)
       );
-      
-      // Find the Schedule button near this time
       for (const timeEl of timeElements) {
         const parent = timeEl.closest('div[class*="campaign"], div[class*="card"]');
         if (parent) {
-          // Fallback: find button by text
           const buttons = Array.from(parent.querySelectorAll('button'));
           const targetBtn = buttons.find(btn => 
             btn.textContent.includes('Schedule') || btn.textContent.includes('Post')
@@ -367,12 +350,7 @@ app.post('/dashboard/campaign/schedule', async (req, res) => {
     if (clicked) {
       console.log(`✅ Clicked Schedule button for ${time}`);
       await delay(2000);
-      
-      res.json({ 
-        success: true, 
-        message: `Campaign scheduled for ${time}`,
-        timestamp: new Date().toISOString()
-      });
+      res.json({ success: true, message: `Campaign scheduled for ${time}` });
     } else {
       res.status(404).json({ error: `Could not find Schedule button for ${time}` });
     }
@@ -381,32 +359,22 @@ app.post('/dashboard/campaign/schedule', async (req, res) => {
   }
 });
 
-/**
- * Unlock dashboard if locked
- */
 app.post('/dashboard/unlock', async (req, res) => {
   try {
-    if (!page) {
-      return res.status(400).json({ error: 'Browser not initialized. Call /init first.' });
-    }
+    if (!page) return res.status(400).json({ error: 'Browser not initialized. Call /init first.' });
     
-    // Check if dashboard is locked
     const isLocked = await page.evaluate(() => {
       return document.body.textContent.includes('Dashboard locked') ||
              document.body.textContent.includes('Enter PIN');
     });
     
-    if (!isLocked) {
-      return res.json({ success: true, message: 'Dashboard is already unlocked' });
-    }
+    if (!isLocked) return res.json({ success: true, message: 'Dashboard is already unlocked' });
     
-    // Enter PIN to unlock
     await page.waitForSelector('input[type="password"], input[type="text"]');
     await page.type('input[type="password"], input[type="text"]', DASHBOARD_PIN);
     await page.keyboard.press('Enter');
     
     await delay(2000);
-    
     console.log('✅ Dashboard unlocked');
     res.json({ success: true, message: 'Dashboard unlocked' });
   } catch (error) {
@@ -414,16 +382,10 @@ app.post('/dashboard/unlock', async (req, res) => {
   }
 });
 
-/**
- * Refresh dashboard
- */
 app.post('/dashboard/refresh', async (req, res) => {
   try {
-    if (!page) {
-      return res.status(400).json({ error: 'Browser not initialized. Call /init first.' });
-    }
+    if (!page) return res.status(400).json({ error: 'Browser not initialized. Call /init first.' });
     
-    // Click the Refresh button if available
     const refreshed = await page.evaluate(() => {
       const refreshBtn = Array.from(document.querySelectorAll('button')).find(
         btn => btn.textContent.includes('Refresh') || btn.getAttribute('aria-label') === 'Refresh'
@@ -435,13 +397,8 @@ app.post('/dashboard/refresh', async (req, res) => {
       return false;
     });
     
-    if (!refreshed) {
-      // Fallback: reload page
-      await page.reload({ waitUntil: 'networkidle2' });
-    }
-    
+    if (!refreshed) await page.reload({ waitUntil: 'networkidle2' });
     await delay(2000);
-    
     console.log('✅ Dashboard refreshed');
     res.json({ success: true, message: 'Dashboard refreshed' });
   } catch (error) {
@@ -449,20 +406,11 @@ app.post('/dashboard/refresh', async (req, res) => {
   }
 });
 
-/**
- * Navigate to MoniBot X/Twitter account
- */
 app.post('/twitter/navigate', async (req, res) => {
   try {
-    if (!page) {
-      return res.status(400).json({ error: 'Browser not initialized. Call /init first.' });
-    }
-    
-    const twitterUrl = 'https://twitter.com/monibot';
-    
-    await page.goto(twitterUrl, { waitUntil: 'networkidle2', timeout: 30000 });
+    if (!page) return res.status(400).json({ error: 'Browser not initialized. Call /init first.' });
+    await page.goto('https://twitter.com/monibot', { waitUntil: 'networkidle2', timeout: 30000 });
     await delay(2000);
-    
     console.log('✅ Navigated to @monibot Twitter');
     res.json({ success: true, message: 'Navigated to @monibot Twitter' });
   } catch (error) {
@@ -470,55 +418,38 @@ app.post('/twitter/navigate', async (req, res) => {
   }
 });
 
-/**
- * Get recent tweets from current Twitter page
- */
 app.get('/twitter/recent', async (req, res) => {
   try {
-    if (!page) {
-      return res.status(400).json({ error: 'Browser not initialized. Call /init first.' });
-    }
-    
+    if (!page) return res.status(400).json({ error: 'Browser not initialized. Call /init first.' });
     const tweets = await page.evaluate(() => {
       const tweetElements = document.querySelectorAll('article[data-testid="tweet"]');
       return Array.from(tweetElements).slice(0, 5).map(tweet => {
         const text = tweet.querySelector('[data-testid="tweetText"]')?.textContent || '';
         const time = tweet.querySelector('time')?.getAttribute('datetime') || '';
-        const metrics = Array.from(tweet.querySelectorAll('[role="group"] span')).map(
-          span => span.textContent
-        );
-        
+        const metrics = Array.from(tweet.querySelectorAll('[role="group"] span')).map(span => span.textContent);
         return { text: text.substring(0, 100), time, metrics };
       });
     });
-    
     res.json({ success: true, tweets });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
-/**
- * Close browser
- */
 app.post('/close', async (req, res) => {
   try {
     stopKeepAlive();
-    
     if (browser) {
       await browser.close();
       browser = null;
       page = null;
       console.log('✅ Browser closed');
     }
-    
     res.json({ success: true, message: 'Browser closed' });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
-
-// ============ Startup ============
 
 app.listen(PORT, () => {
   console.log('┌─────────────────────────────────────────────────┐');
@@ -528,21 +459,10 @@ app.listen(PORT, () => {
   console.log(`🚀 Server running on port ${PORT}`);
   console.log(`📊 Dashboard URL: ${DASHBOARD_URL}`);
   console.log(`🔐 PIN: ${DASHBOARD_PIN}`);
-  console.log(`👁️  Headless: ${HEADLESS}\n`);
-  console.log('API Endpoints:');
-  console.log('  POST /init - Initialize browser and login');
-  console.log('  GET  /screenshot - Capture current page');
-  console.log('  GET  /dashboard/data - Get dashboard data');
-  console.log('  POST /dashboard/campaign/schedule - Click campaign schedule');
-  console.log('  POST /dashboard/unlock - Unlock dashboard');
-  console.log('  POST /dashboard/refresh - Refresh dashboard');
-  console.log('  POST /twitter/navigate - Go to @monibot Twitter');
-  console.log('  GET  /twitter/recent - Get recent tweets');
-  console.log('  POST /close - Close browser\n');
+  console.log(`💉 Wallet Injection: ${WALLET_STORAGE_KEY ? 'ENABLED' : 'DISABLED'}`);
   console.log('Ready for OpenClaw agent control! 🤖');
 });
 
-// Graceful shutdown
 process.on('SIGINT', async () => {
   console.log('\n🛑 Shutting down...');
   stopKeepAlive();

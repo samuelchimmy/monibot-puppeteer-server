@@ -6,9 +6,10 @@
  * 
  * Environment Variables:
  * - PORT: Server port (default: 3000)
- * - DASHBOARD_URL: MoniPay dashboard URL (default: https://monipay.xyz/)
- * - DASHBOARD_PIN: PIN for authentication (default: 0902)
- * - HEADLESS: Run browser in headless mode (default: true)
+ * - DASHBOARD_URL: MoniPay dashboard URL
+ * - DASHBOARD_PIN: PIN for authentication
+ * - WALLET_STORAGE_KEY: Key for local storage injection
+ * - WALLET_STORAGE_VALUE: Value for local storage injection
  */
 
 import express from 'express';
@@ -20,10 +21,15 @@ dotenv.config();
 const app = express();
 app.use(express.json());
 
+// --- Configuration ---
 const PORT = process.env.PORT || 3000;
 const DASHBOARD_URL = process.env.DASHBOARD_URL || 'https://monipay.xyz/';
 const DASHBOARD_PIN = process.env.DASHBOARD_PIN || '0902';
 const HEADLESS = process.env.HEADLESS !== 'false';
+
+// --- NEW: Wallet Credentials ---
+const WALLET_STORAGE_KEY = process.env.WALLET_STORAGE_KEY; 
+const WALLET_STORAGE_VALUE = process.env.WALLET_STORAGE_VALUE;
 
 let browser = null;
 let page = null;
@@ -37,7 +43,7 @@ const delay = (time) => new Promise(function(resolve) {
 // ============ Browser Management ============
 
 /**
- * Initialize browser and navigate to dashboard
+ * Initialize browser with Railway-compatible settings
  */
 async function initBrowser() {
   try {
@@ -71,26 +77,47 @@ async function initBrowser() {
 }
 
 /**
- * Navigate to dashboard and authenticate
+ * Navigate to dashboard, INJECT WALLET, and authenticate
  */
 async function navigateToDashboard() {
   try {
-    console.log('🔑 Navigating to dashboard and authenticating...');
+    console.log('🔑 Navigating to dashboard...');
     
-    // Step 1: Load homepage
-    await page.goto(DASHBOARD_URL, { waitUntil: 'networkidle2', timeout: 60000 });
-    console.log('  ✅ Homepage loaded');
+    // Step 1: Go to the site initially to set up the domain scope
+    await page.goto(DASHBOARD_URL, { waitUntil: 'domcontentloaded' });
     
-    // Step 2: Enter PIN on welcome page
-    await page.waitForSelector('input[type="password"], input[type="text"]', { timeout: 15000 });
-    await page.type('input[type="password"], input[type="text"]', DASHBOARD_PIN);
-    await page.keyboard.press('Enter');
-    console.log('  ✅ Welcome PIN entered');
+    // Step 2: INJECT LOCAL STORAGE (Critical for Railway)
+    if (WALLET_STORAGE_KEY && WALLET_STORAGE_VALUE) {
+        console.log('💉 Injecting Wallet Data into LocalStorage...');
+        await page.evaluate((key, value) => {
+            localStorage.setItem(key, value);
+        }, WALLET_STORAGE_KEY, WALLET_STORAGE_VALUE);
+        
+        console.log('✅ Wallet data injected. Reloading page...');
+        
+        // Step 3: Reload page so the app reads the new storage data
+        await page.reload({ waitUntil: 'networkidle2', timeout: 60000 });
+    } else {
+        console.log('⚠️ No WALLET_STORAGE_KEY found. Assuming manual setup or public page.');
+        await page.waitForSelector('body', { timeout: 30000 });
+    }
+
+    console.log('  ✅ Homepage loaded (Post-Injection)');
     
-    // Wait for page to load
+    // Step 4: Enter PIN on welcome page
+    try {
+        await page.waitForSelector('input[type="password"], input[type="text"]', { timeout: 15000 });
+        await page.type('input[type="password"], input[type="text"]', DASHBOARD_PIN);
+        await page.keyboard.press('Enter');
+        console.log('  ✅ Welcome PIN entered');
+    } catch (e) {
+        console.error('❌ Could not find PIN input. The bot might be stuck on "Create Wallet" screen.');
+        throw new Error('Login failed: PIN input not found. Check WALLET_STORAGE_VALUE.');
+    }
+    
     await delay(2000);
     
-    // Step 3: Click settings icon (top right)
+    // Step 5: Click settings icon (top right)
     try {
         await page.waitForSelector('[aria-label="Settings"], button[class*="settings"]', { timeout: 10000 });
         await page.click('[aria-label="Settings"], button[class*="settings"]');
@@ -101,7 +128,7 @@ async function navigateToDashboard() {
     
     await delay(1000);
     
-    // Step 4: Enter PIN again in settings (if prompted)
+    // Step 6: Enter PIN again in settings (if prompted)
     const settingsPinInput = await page.$('input[type="password"], input[type="text"]');
     if (settingsPinInput) {
         await page.type('input[type="password"], input[type="text"]', DASHBOARD_PIN);
@@ -110,7 +137,7 @@ async function navigateToDashboard() {
         await delay(2000);
     }
     
-    // Step 5: Scroll to "Monibot AI" section
+    // Step 7: Scroll to "Monibot AI" section
     await page.evaluate(() => {
       const monibotSection = Array.from(document.querySelectorAll('*')).find(
         el => el.textContent && (el.textContent.includes('MoniBot AI') || el.textContent.includes('Monibot AI'))
@@ -123,7 +150,7 @@ async function navigateToDashboard() {
     
     await delay(1000);
     
-    // Step 6: Click MoniBot AI section/button
+    // Step 8: Click MoniBot AI section/button
     await page.evaluate(() => {
       const monibotButton = Array.from(document.querySelectorAll('button, div[role="button"], a')).find(
         el => el.textContent && (el.textContent.includes('MoniBot AI') || el.textContent.includes('Monibot AI'))
@@ -134,7 +161,7 @@ async function navigateToDashboard() {
     
     await delay(2000);
     
-    // Step 7: Wallet authentication (enter PIN again)
+    // Step 9: Wallet authentication (enter PIN again)
     const pinInput = await page.$('input[type="password"], input[type="text"]');
     if (pinInput) {
       await pinInput.click({ clickCount: 3 }); // Select all
@@ -143,7 +170,7 @@ async function navigateToDashboard() {
       console.log('  ✅ Wallet authenticated');
     }
     
-    // Step 8: Wait for dashboard to load
+    // Step 10: Wait for dashboard to load
     await delay(3000);
     
     // Verify dashboard loaded
@@ -528,6 +555,7 @@ app.listen(PORT, () => {
   console.log(`🚀 Server running on port ${PORT}`);
   console.log(`📊 Dashboard URL: ${DASHBOARD_URL}`);
   console.log(`🔐 PIN: ${DASHBOARD_PIN}`);
+  console.log(`💉 Wallet Injection: ${WALLET_STORAGE_KEY ? 'ENABLED' : 'DISABLED'}`);
   console.log(`👁️  Headless: ${HEADLESS}\n`);
   console.log('API Endpoints:');
   console.log('  POST /init - Initialize browser and login');

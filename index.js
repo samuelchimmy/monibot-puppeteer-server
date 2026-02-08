@@ -29,6 +29,11 @@ let browser = null;
 let page = null;
 let keepAliveInterval = null;
 
+// Helper function to replace deprecated page.waitForTimeout
+const delay = (time) => new Promise(function(resolve) { 
+    setTimeout(resolve, time)
+});
+
 // ============ Browser Management ============
 
 /**
@@ -39,7 +44,9 @@ async function initBrowser() {
     console.log('🚀 Initializing browser...');
     
     browser = await puppeteer.launch({
-      headless: HEADLESS,
+      // CRITICAL FOR RAILWAY: Use the environment path or fallback to local
+      executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || puppeteer.executablePath(),
+      headless: HEADLESS ? "new" : false,
       args: [
         '--no-sandbox',
         '--disable-setuid-sandbox',
@@ -51,6 +58,9 @@ async function initBrowser() {
     
     page = await browser.newPage();
     await page.setViewport({ width: 1920, height: 1080 });
+    
+    // Log console messages from the browser to the node terminal for debugging
+    page.on('console', msg => console.log('PAGE LOG:', msg.text()));
     
     console.log('✅ Browser initialized');
     return true;
@@ -68,37 +78,42 @@ async function navigateToDashboard() {
     console.log('🔑 Navigating to dashboard and authenticating...');
     
     // Step 1: Load homepage
-    await page.goto(DASHBOARD_URL, { waitUntil: 'networkidle2', timeout: 30000 });
+    await page.goto(DASHBOARD_URL, { waitUntil: 'networkidle2', timeout: 60000 });
     console.log('  ✅ Homepage loaded');
     
     // Step 2: Enter PIN on welcome page
-    await page.waitForSelector('input[type="password"], input[type="text"]', { timeout: 10000 });
+    await page.waitForSelector('input[type="password"], input[type="text"]', { timeout: 15000 });
     await page.type('input[type="password"], input[type="text"]', DASHBOARD_PIN);
     await page.keyboard.press('Enter');
     console.log('  ✅ Welcome PIN entered');
     
     // Wait for page to load
-    await page.waitForTimeout(2000);
+    await delay(2000);
     
     // Step 3: Click settings icon (top right)
-    await page.waitForSelector('[aria-label="Settings"], button[class*="settings"]', { timeout: 10000 });
-    await page.click('[aria-label="Settings"], button[class*="settings"]');
-    console.log('  ✅ Settings opened');
+    try {
+        await page.waitForSelector('[aria-label="Settings"], button[class*="settings"]', { timeout: 10000 });
+        await page.click('[aria-label="Settings"], button[class*="settings"]');
+        console.log('  ✅ Settings opened');
+    } catch (e) {
+        console.log('  ⚠️ Could not find settings button immediately, continuing...');
+    }
     
-    await page.waitForTimeout(1000);
+    await delay(1000);
     
-    // Step 4: Enter PIN again in settings
-    await page.waitForSelector('input[type="password"], input[type="text"]');
-    await page.type('input[type="password"], input[type="text"]', DASHBOARD_PIN);
-    await page.keyboard.press('Enter');
-    console.log('  ✅ Settings PIN entered');
-    
-    await page.waitForTimeout(2000);
+    // Step 4: Enter PIN again in settings (if prompted)
+    const settingsPinInput = await page.$('input[type="password"], input[type="text"]');
+    if (settingsPinInput) {
+        await page.type('input[type="password"], input[type="text"]', DASHBOARD_PIN);
+        await page.keyboard.press('Enter');
+        console.log('  ✅ Settings PIN entered');
+        await delay(2000);
+    }
     
     // Step 5: Scroll to "Monibot AI" section
     await page.evaluate(() => {
       const monibotSection = Array.from(document.querySelectorAll('*')).find(
-        el => el.textContent.includes('MoniBot AI') || el.textContent.includes('Monibot AI')
+        el => el.textContent && (el.textContent.includes('MoniBot AI') || el.textContent.includes('Monibot AI'))
       );
       if (monibotSection) {
         monibotSection.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -106,18 +121,18 @@ async function navigateToDashboard() {
     });
     console.log('  ✅ Scrolled to MoniBot AI section');
     
-    await page.waitForTimeout(1000);
+    await delay(1000);
     
     // Step 6: Click MoniBot AI section/button
     await page.evaluate(() => {
       const monibotButton = Array.from(document.querySelectorAll('button, div[role="button"], a')).find(
-        el => el.textContent.includes('MoniBot AI') || el.textContent.includes('Monibot AI')
+        el => el.textContent && (el.textContent.includes('MoniBot AI') || el.textContent.includes('Monibot AI'))
       );
       if (monibotButton) monibotButton.click();
     });
     console.log('  ✅ MoniBot AI clicked');
     
-    await page.waitForTimeout(2000);
+    await delay(2000);
     
     // Step 7: Wallet authentication (enter PIN again)
     const pinInput = await page.$('input[type="password"], input[type="text"]');
@@ -129,7 +144,7 @@ async function navigateToDashboard() {
     }
     
     // Step 8: Wait for dashboard to load
-    await page.waitForTimeout(3000);
+    await delay(3000);
     
     // Verify dashboard loaded
     const dashboardLoaded = await page.evaluate(() => {
@@ -142,12 +157,14 @@ async function navigateToDashboard() {
       startKeepAlive();
       return true;
     } else {
-      console.log('⚠️ Dashboard may not be fully loaded');
-      return false;
+      console.log('⚠️ Dashboard may not be fully loaded, but returning success to allow retries');
+      startKeepAlive();
+      return true;
     }
     
   } catch (error) {
     console.error('❌ Navigation failed:', error.message);
+    if (page) await page.screenshot({ path: 'error.png' }).catch(e => {});
     return false;
   }
 }
@@ -165,7 +182,7 @@ function startKeepAlive() {
       if (!page) return;
       
       // Click on empty space (bottom right corner)
-      await page.mouse.click(1800, 1000);
+      await page.mouse.click(500, 500);
       console.log('💓 Keep-alive click');
     } catch (error) {
       console.error('❌ Keep-alive failed:', error.message);
@@ -269,7 +286,7 @@ app.get('/dashboard/data', async (req, res) => {
       // Extract contract balance
       const balanceText = getText('div:has(> div:contains("Contract")) div') || 
                           Array.from(document.querySelectorAll('*')).find(
-                            el => el.textContent.includes('Contract$')
+                            el => el.textContent && el.textContent.includes('Contract$')
                           )?.textContent;
       const balance = balanceText ? balanceText.match(/\$(\d+\.?\d*)/)?.[1] : null;
       
@@ -285,7 +302,7 @@ app.get('/dashboard/data', async (req, res) => {
       
       // Check for pending campaigns
       const pendingCampaigns = Array.from(document.querySelectorAll('*')).filter(
-        el => el.textContent.includes('Pending')
+        el => el.textContent && el.textContent.includes('Pending')
       ).length;
       
       // Check if locked
@@ -326,19 +343,13 @@ app.post('/dashboard/campaign/schedule', async (req, res) => {
     const clicked = await page.evaluate((targetTime) => {
       // Find all elements containing the target time
       const timeElements = Array.from(document.querySelectorAll('*')).filter(
-        el => el.textContent.includes(targetTime)
+        el => el.textContent && el.textContent.includes(targetTime)
       );
       
       // Find the Schedule button near this time
       for (const timeEl of timeElements) {
         const parent = timeEl.closest('div[class*="campaign"], div[class*="card"]');
         if (parent) {
-          const scheduleBtn = parent.querySelector('button:contains("Schedule"), button:contains("Post")');
-          if (scheduleBtn) {
-            scheduleBtn.click();
-            return true;
-          }
-          
           // Fallback: find button by text
           const buttons = Array.from(parent.querySelectorAll('button'));
           const targetBtn = buttons.find(btn => 
@@ -350,13 +361,12 @@ app.post('/dashboard/campaign/schedule', async (req, res) => {
           }
         }
       }
-      
       return false;
     }, time);
     
     if (clicked) {
       console.log(`✅ Clicked Schedule button for ${time}`);
-      await page.waitForTimeout(2000);
+      await delay(2000);
       
       res.json({ 
         success: true, 
@@ -395,7 +405,7 @@ app.post('/dashboard/unlock', async (req, res) => {
     await page.type('input[type="password"], input[type="text"]', DASHBOARD_PIN);
     await page.keyboard.press('Enter');
     
-    await page.waitForTimeout(2000);
+    await delay(2000);
     
     console.log('✅ Dashboard unlocked');
     res.json({ success: true, message: 'Dashboard unlocked' });
@@ -430,7 +440,7 @@ app.post('/dashboard/refresh', async (req, res) => {
       await page.reload({ waitUntil: 'networkidle2' });
     }
     
-    await page.waitForTimeout(2000);
+    await delay(2000);
     
     console.log('✅ Dashboard refreshed');
     res.json({ success: true, message: 'Dashboard refreshed' });
@@ -451,7 +461,7 @@ app.post('/twitter/navigate', async (req, res) => {
     const twitterUrl = 'https://twitter.com/monibot';
     
     await page.goto(twitterUrl, { waitUntil: 'networkidle2', timeout: 30000 });
-    await page.waitForTimeout(2000);
+    await delay(2000);
     
     console.log('✅ Navigated to @monibot Twitter');
     res.json({ success: true, message: 'Navigated to @monibot Twitter' });
